@@ -84,6 +84,7 @@ a{color:#38bdf8}
 .qt.c3{grid-template-columns:1fr 34px 100px}
 details{margin:8px 0}summary{cursor:pointer;font-weight:700}details p{margin:6px 0}
 .med{width:auto;padding:14px 34px;font-size:1.05rem;border-radius:16px;margin:12px 0}
+.thumb{width:84px;height:84px;object-fit:cover;border-radius:12px;margin:6px 6px 0 0}
 </style>
 </head>
 <body>
@@ -258,7 +259,7 @@ async function loadDash() {
   const n = s => logs.filter(l => l.current_status === s).length;
   let banners = '';
   if (isOwner || role === 'owner' || role === 'admin') {
-    const [P, iv] = await Promise.all([payrollData(), sb.from('quotation_details').select('invoice_status').eq('company_id', companyId).eq('is_saved_as_invoice', true)]);
+    const [P, iv] = await Promise.all([payrollData(), sb.from('quotation_details').select('invoice_status').eq('company_id', companyId).eq('is_saved_as_invoice', true).eq('archived', false)]);
     const due = (P.rows || []).filter(r => r.ready).length, open = (iv.data || []).filter(x => x.invoice_status !== 'Paid').length;
     if (due) banners += `<div class="row s-Working" data-go="payroll" style="cursor:pointer">💸 ${due} staff member${due > 1 ? 's have' : ' has'} completed their work days. Payment is due ›</div>`;
     if (open) banners += `<div class="row s-Ontheway" data-go="invoices" style="cursor:pointer">📨 ${open} invoice${open > 1 ? 's' : ''} awaiting payment ›</div>`;
@@ -311,8 +312,8 @@ async function loadShift() {
       .gte('clock_in_time', start.toISOString()).order('clock_in_time', { ascending: false }),
     sb.from('schedules').select('*').eq('assigned_staff_id', me.id)
       .gte('schedule_date', today).order('schedule_date').order('start_time').limit(5),
-    sb.from('clients').select('id,client_name').eq('company_id', companyId),
-    sb.from('projects').select('id,project_name').eq('company_id', companyId).neq('status', 'Completed'),
+    sb.from('clients').select('id,client_name').eq('company_id', companyId).eq('archived', false),
+    sb.from('projects').select('id,project_name').eq('company_id', companyId).eq('archived', false).neq('status', 'Completed'),
     sb.from('payroll').select('status').eq('staff_id', me.id).eq('pay_period_start', monthInfo().startStr),
     sb.from('staff_logs').select('clock_in_time').eq('staff_id', me.id).eq('current_status', 'Done').gte('clock_in_time', monthInfo().start.toISOString())
   ]);
@@ -328,6 +329,18 @@ async function loadShift() {
   const paidNow = (mp.data || []).some(x => x.status === 'Paid'), mdays = workDays(md.data || []);
   const banner = paidNow ? '<div class="row s-Done">🎉 Month completed! Your payment has been made.</div>'
     : me.days_to_pay ? `<div class="row s-Ontheway">📅 ${mdays} / ${me.days_to_pay} work days this month</div>` : '';
+  let tools = '';
+  if (openLog) {
+    const bp = openLog.before_photos || [], ap = openLog.after_photos || [], ck = openLog.checklist || [];
+    const urls = await photoUrls([...bp, ...ap]);
+    const th = (n, off) => Array.from({ length: n }, (_, i) => `<img class="thumb" alt="" src="${esc(urls[off + i] || '')}">`).join('');
+    tools = `<h2>📸 Photos</h2><div class="row" style="display:block">
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><label class="chip" style="cursor:pointer;margin:0">+ Before photo<input type="file" accept="image/*" hidden data-photo="before"></label>
+      <label class="chip" style="cursor:pointer;margin:0">+ After photo<input type="file" accept="image/*" hidden data-photo="after"></label></div>
+      ${bp.length ? `<div class="mute" style="margin-top:8px">Before</div>${th(bp.length, 0)}` : ''}${ap.length ? `<div class="mute" style="margin-top:8px">After</div>${th(ap.length, bp.length)}` : ''}</div>
+      <h2>✅ Cleaning checklist · ${ck.length}/${CHECKLIST.length}</h2>
+      ${CHECKLIST.map((it, i) => `<div class="row" style="align-items:center;justify-content:flex-start;gap:12px"><input type="checkbox" data-ck="${i}" ${ck.includes(it) ? 'checked' : ''} style="width:24px;height:24px;flex:none"><span>${esc(it)}</span></div>`).join('')}`;
+  }
   let btn;
   if (!openLog) btn = `<button class="med b-green" id="cibtn" type="button">✅ Check in</button>
     <div id="cipanel" class="row" hidden style="display:block;margin-top:4px"><p class="mute" style="margin:0 0 10px">Tell us about this job</p>${projSel}
@@ -338,7 +351,7 @@ async function loadShift() {
   $('body').innerHTML = `
     ${banner}<div style="display:flex;align-items:center;gap:12px;margin-top:18px">${av(me.full_name, me.photo_url, 56)}<div><h2 style="margin:0">${greet()}, ${esc((me.full_name || '').split(' ')[0])}! ${sun()}</h2><label class="chip" style="cursor:pointer;margin:6px 0 0">📷 Change photo<input id="myphoto" type="file" accept="image/*" hidden></label></div></div>
     ${openLog ? `<div class="row s-${esc(openLog.current_status.replace(/\s/g, ''))}"><strong>${esc(openLog.current_status)}</strong><span class="mute">since ${esc(fmt(openLog.clock_in_time))}</span></div>` : ''}
-    ${btn}
+    ${openLog ? tools : ''}${btn}
     <button class="big ghost" style="width:100%" data-add="urgent">Report an urgent issue</button>
     <h2>My upcoming jobs</h2>
     ${(sc.data || []).length ? sc.data.map(s => `
@@ -436,11 +449,13 @@ const ENT = {
 
 async function loadList(kind) {
   const E = ENT[kind];
+  let rq = sb.from(E.table).select('*').eq('company_id', companyId);
+  if (ARCH.includes(kind)) rq = rq.eq('archived', showArch);
   const [rows, cl, st, pr, hr] = await Promise.all([
-    sb.from(E.table).select('*').eq('company_id', companyId).order(E.order[0], { ascending: E.order[1] }),
-    sb.from('clients').select('id,client_name').eq('company_id', companyId).order('client_name'),
-    sb.from('staff').select('id,full_name,photo_url,status').eq('company_id', companyId).order('full_name'),
-    sb.from('projects').select('id,project_name').eq('company_id', companyId).order('project_name'),
+    rq.order(E.order[0], { ascending: E.order[1] }),
+    sb.from('clients').select('id,client_name,archived').eq('company_id', companyId).order('client_name'),
+    sb.from('staff').select('id,full_name,photo_url,status,archived').eq('company_id', companyId).order('full_name'),
+    sb.from('projects').select('id,project_name,archived').eq('company_id', companyId).order('project_name'),
     kind === 'projects' ? sb.from('staff_logs').select('project_id,total_hours_logged').eq('company_id', companyId).not('project_id', 'is', null) : Promise.resolve({ data: [] })
   ]);
   const bad = [rows, cl, st, pr, hr].find(r => r.error);
@@ -451,7 +466,7 @@ async function loadList(kind) {
               sn: Object.fromEntries(pick.staff.map(x => [x.id, x.full_name])),
               pn: Object.fromEntries(pick.projects.map(x => [x.id, x.project_name])),
               hrs: (hr.data || []).reduce((m, l) => (m[l.project_id] = (m[l.project_id] || 0) + Number(l.total_hours_logged || 0), m), {}) };
-  $('body').innerHTML = `<div class="head"><h2>${E.title}</h2><button class="ghost" data-add="${kind}">+ Add</button></div>`
+  $('body').innerHTML = `<div class="head"><h2>${E.title}${showArch ? ' · archived' : ''}</h2><span>${ARCH.includes(kind) ? `<button class="ghost" data-arch="1">${showArch ? '← Active' : '📦 Archived'}</button> ` : ''}${showArch ? '' : `<button class="ghost" data-add="${kind}">+ Add</button>`}</span></div>`
     + (E.summary ? E.summary(rowsCache, L) : '')
     + (rowsCache.length ? rowsCache.map((r, i) => {
         if (kind === 'finance' && finFilter !== 'all' && r.transaction_type !== finFilter) return '';
@@ -479,14 +494,14 @@ async function loadTimesheets() {
 }
 
 function openForm(kind, row) {
-  editing = true;
+  editing = true; curForm = { kind, row };
   const E = ENT[kind], r = row || {};
   const field = ([k, label, type, req, def]) => {
     const v = r[k] ?? def ?? '';
     let ctl;
     if (type.startsWith('pick:')) {
       const src = type.slice(5);
-      const opts = OPT[src] ? OPT[src].map(x => [x, x]) : (pick[src] || []).filter(o => o.status !== 'Terminated').map(o => [o.id, o.client_name || o.full_name || o.project_name]);
+      const opts = OPT[src] ? OPT[src].map(x => [x, x]) : (pick[src] || []).filter(o => o.status !== 'Terminated' && !o.archived).map(o => [o.id, o.client_name || o.full_name || o.project_name]);
       ctl = `<select name="${k}" ${req ? 'required' : ''}><option value="">—</option>${opts.map(([id, n]) =>
         `<option value="${esc(id)}" ${String(id) === String(v) ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>`;
     } else if (type === 'photo') {
@@ -501,6 +516,7 @@ function openForm(kind, row) {
       ${E.compute ? '<p class="mute" id="qt"></p>' : ''}
       <button class="big b-blue">Save</button>
       <button type="button" class="big ghost" style="width:100%" data-cancel="1">Cancel</button>
+      ${row && DELKINDS.includes(kind) ? (row.archived ? '<button type="button" class="big ghost" style="width:100%" data-restore="1">↩ Restore</button>' : '<button type="button" class="big ghost" style="width:100%;color:#ef4444" data-del2="1">🗑 Delete</button>') : ''}
     </form><p class="msg" id="fmsg"></p>`;
   if (E.compute) {
     const f = $('ef');
@@ -575,7 +591,7 @@ function spread(items, target) {
 
 async function loadPricing(inv = false) {
   editing = true;
-  const c = await sb.from('clients').select('id,client_name,address').eq('company_id', companyId).order('client_name');
+  const c = await sb.from('clients').select('id,client_name,address').eq('company_id', companyId).eq('archived', false).order('client_name');
   pick.clients = c.data || [];
   qs = { type: 'Post-Construction', step: 1, costs: {}, mode: '%', profit: '', client: '', items: [], inv };
   renderCosts();
@@ -661,6 +677,7 @@ function showQuote(q) {
       ${q.invoice ? '' : '<button class="ghost" id="qinv" style="background:linear-gradient(90deg,#16a34a,#2563eb);color:#fff;border:0">Convert to Invoice</button>'}
       ${q.invoice && st === 'Unpaid' ? '<button class="ghost" id="qsent">📨 Mark as sent</button>' : ''}
       ${q.invoice && st !== 'Paid' ? '<select id="paym" style="width:auto"><option>Bank transfer</option><option>Cash</option><option>POS</option><option>Other</option></select><button class="ghost" id="qpaid" style="background:#16a34a;color:#fff;border:0">✅ Mark as paid</button>' : ''}
+      ${q.invoice && st !== 'Unpaid' ? '<button class="ghost" id="qdel" style="color:#ef4444">📦 Archive</button>' : '<button class="ghost" id="qdel" style="color:#ef4444">🗑 Delete</button>'}
       <button class="ghost" id="qnew">+ New</button></div>
     <div id="qdoc" class="row" style="display:block;padding:20px">
       <div style="display:flex;gap:12px;align-items:center">${co.logo_url ? `<img src="${esc(co.logo_url)}" alt="" style="width:56px;height:56px;border-radius:12px;object-fit:cover">` : ''}
@@ -708,7 +725,7 @@ async function toInvoice(btn) {
 async function loadQuotes(inv = false) {
   const [q, d, cl] = await Promise.all([
     sb.from('pricing_quotations').select('id,client_id,cleaning_type,final_price,created_at').eq('company_id', companyId).order('created_at', { ascending: false }),
-    sb.from('quotation_details').select('id,pricing_quotation_id,line_items,is_saved_as_invoice,pdf_download_count,invoice_status,paid_on,due_date,notes').eq('company_id', companyId),
+    sb.from('quotation_details').select('id,pricing_quotation_id,line_items,is_saved_as_invoice,pdf_download_count,invoice_status,paid_on,due_date,notes,archived').eq('company_id', companyId),
     sb.from('clients').select('id,client_name,address').eq('company_id', companyId)
   ]);
   const bad = [q, d, cl].find(r => r.error);
@@ -717,8 +734,8 @@ async function loadQuotes(inv = false) {
   rowsCache = (q.data || []).map(r => {
     const x = (d.data || []).find(y => y.pricing_quotation_id === r.id) || {};
     return { address: ((cl.data || []).find(c => c.id === r.client_id) || {}).address, istatus: x.invoice_status || (x.is_saved_as_invoice ? 'Unpaid' : null), id: r.id, detailId: x.id, clientId: r.client_id, client: cn[r.client_id] || 'Client', type: r.cleaning_type, total: r.final_price,
-      date: r.created_at, due: x.due_date, notes: x.notes, items: x.line_items || [], invoice: !!x.is_saved_as_invoice, pdf: x.pdf_download_count || 0 };
-  });
+      date: r.created_at, due: x.due_date, notes: x.notes, items: x.line_items || [], invoice: !!x.is_saved_as_invoice, pdf: x.pdf_download_count || 0, archived: !!x.archived };
+  }).filter(r => !r.archived);
   const stat = r => r.istatus === 'Paid' ? '✅ Paid' : r.istatus === 'Sent' ? '📨 Sent' : '⏳ Unpaid';
   $('body').innerHTML = `<div class="head"><h2>${inv ? 'Invoices' : 'Quotations'}</h2>${inv ? '<button class="ghost" data-newinv="1">+ New invoice</button>' : ''}</div>` + (rowsCache.length ? rowsCache.map((r, i) => inv && !r.invoice ? '' : `
     <div class="row tap" data-q="${i}"><div><strong>${esc(r.client)}</strong><br><span class="mute">${esc(r.type || '')} · ${esc(new Date(r.date).toLocaleDateString('en-GB'))}${r.invoice ? ' · ' + stat(r) : ''}</span></div><strong>${ngn(r.total)}</strong></div>`).join('')
@@ -810,8 +827,8 @@ async function loadActivity() {
   const title = { 'On the way': '🚗 On the way', Working: '🧽 Working now', Done: '✅ Done today' }[actFilter] || actFilter;
   $('body').innerHTML = `<div class="head"><button class="ghost" data-go="dash">← Dashboard</button></div><h2>${title}</h2>`
     + ((lg.data || []).length ? lg.data.map(l => `
-      <div class="row s-${esc(String(l.current_status).replace(/\s/g, ''))}">
-        <div><strong>${esc(sn[l.staff_id] || 'Staff member')}</strong><br><span class="mute">${esc(pn[l.project_id] || 'No project')} · ${esc(fmt(l.clock_in_time))}${l.clock_out_time ? ' – ' + esc(fmt(l.clock_out_time)) : ''}${l.latitude != null ? ` · <a href="https://www.google.com/maps?q=${l.latitude},${l.longitude}" target="_blank" rel="noopener">📍 Map</a>` : ''}</span></div>
+      <div class="row tap s-${esc(String(l.current_status).replace(/\s/g, ''))}" data-job="${l.id}">
+        <div><strong>${esc(sn[l.staff_id] || 'Staff member')}</strong><br><span class="mute">${esc(pn[l.project_id] || 'No project')} · ${esc(fmt(l.clock_in_time))}${l.clock_out_time ? ' – ' + esc(fmt(l.clock_out_time)) : ''}${l.latitude != null ? ` · <a href="https://www.google.com/maps?q=${l.latitude},${l.longitude}" target="_blank" rel="noopener">📍 Map</a>` : ''}${esc(jobBadge(l))}</span></div>
         ${l.total_hours_logged ? `<strong>${esc(l.total_hours_logged)} h</strong>` : ''}</div>`).join('')
       : '<p class="mute">Nobody here right now. 🌤️</p>');
 }
@@ -916,11 +933,11 @@ function renderHome() {
   const live = rows.filter(l => l.current_status !== 'Done'), past = rows.filter(l => l.current_status === 'Done');
   const map = l => l.latitude != null ? ` · <a href="https://www.google.com/maps?q=${l.latitude},${l.longitude}" target="_blank" rel="noopener">📍 Map</a>` : '';
   const face = l => av(nm(l), (hc.st[l.staff_id] || {}).photo_url);
-  const card = l => `<div class="row s-${esc(String(l.current_status).replace(/\s/g, ''))}">${face(l)}
-    <div style="flex:1"><strong>${esc(nm(l))}</strong> <span class="mute">· ${esc(l.current_status)}</span><br><span class="mute">${esc(cn(l))} · since ${esc(fmt(l.clock_in_time))}${map(l)}</span></div>
+  const card = l => `<div class="row tap s-${esc(String(l.current_status).replace(/\s/g, ''))}" data-job="${l.id}">${face(l)}
+    <div style="flex:1"><strong>${esc(nm(l))}</strong> <span class="mute">· ${esc(l.current_status)}</span><br><span class="mute">${esc(cn(l))} · since ${esc(fmt(l.clock_in_time))}${map(l)}${esc(jobBadge(l))}</span></div>
     <button class="ghost" data-co="${l.id}">Check out</button></div>`;
-  const hist = l => `<div class="row">${face(l)}<div style="flex:1"><strong>${esc(nm(l))}</strong><br>
-    <span class="mute">${esc(cn(l))} · ${esc(new Date(l.clock_in_time).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }))} · ${esc(fmt(l.clock_in_time))} – ${esc(fmt(l.clock_out_time))}${map(l)}</span></div>
+  const hist = l => `<div class="row tap" data-job="${l.id}">${face(l)}<div style="flex:1"><strong>${esc(nm(l))}</strong><br>
+    <span class="mute">${esc(cn(l))} · ${esc(new Date(l.clock_in_time).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }))} · ${esc(fmt(l.clock_in_time))} – ${esc(fmt(l.clock_out_time))}${map(l)}${esc(jobBadge(l))}</span></div>
     <strong>${l.total_hours_logged != null ? esc(l.total_hours_logged) + ' h' : ''}</strong></div>`;
   $('hclist').innerHTML = `<h2>🟢 Currently checked in (${live.length})</h2>${live.map(card).join('') || '<p class="mute">Nobody is out on a home cleaning job right now.</p>'}
     <h2>History</h2>${past.map(hist).join('') || '<p class="mute">No history yet.</p>'}`;
@@ -1115,7 +1132,7 @@ $('sf').addEventListener('submit', async e => {
 let iv = null;
 async function loadInvoiceForm() {
   editing = true;
-  const c = await sb.from('clients').select('id,client_name,address').eq('company_id', companyId).order('client_name');
+  const c = await sb.from('clients').select('id,client_name,address').eq('company_id', companyId).eq('archived', false).order('client_name');
   pick.clients = c.data || [];
   iv = { client: '', address: '', jtype: OPT.jtype[0], date: new Date().toLocaleDateString('en-CA'), due: '', items: [{ name: '', amount: '' }], notes: '' };
   renderInvoiceForm();
@@ -1283,11 +1300,131 @@ async function deleteAgency(id) {
   toast('Agency deleted 🗑'); loadAgencies();
 }
 
+// ---- Checklist, job photos, delete and archive ----
+const CHECKLIST = ['Dust all surfaces', 'Sweep and mop floors', 'Vacuum carpets and rugs', 'Clean windows and mirrors', 'Wipe doors and switches',
+  'Kitchen: counters, sink and stove', 'Bathroom: toilet, sink and shower', 'Empty the bins', 'Final walk-through'];
+const DELKINDS = ['staff', 'clients', 'projects', 'schedules', 'urgent', 'finance'];
+const ARCH = ['staff', 'clients', 'projects'];
+const HIST = {
+  staff: [['staff_logs', 'staff_id'], ['payroll', 'staff_id'], ['schedules', 'assigned_staff_id'], ['projects', 'supervisor_id'], ['home_cleaning_logs', 'staff_id']],
+  clients: [['schedules', 'client_id'], ['pricing_quotations', 'client_id'], ['staff_logs', 'client_id']],
+  projects: [['staff_logs', 'project_id'], ['urgent_issues', 'project_id']]
+};
+let showArch = false, curForm = null;
+const jobBadge = l => {
+  const n = (l.before_photos || []).length + (l.after_photos || []).length, c = (l.checklist || []).length;
+  return (n ? ' · 📸 ' + n : '') + (c ? ' · ✅ ' + c + '/' + CHECKLIST.length : '');
+};
+const done = r => (r.error || (r.data && r.data.length)) ? r : { error: { message: 'You do not have permission to do this.' } };
+const NAME = r => r.full_name || r.client_name || r.project_name || r.issue_title || r.description || 'this item';
+
+async function photoUrls(paths) {
+  if (!paths.length) return [];
+  const r = await sb.storage.from('job-photos').createSignedUrls(paths, 3600);
+  const m = Object.fromEntries((r.data || []).map(x => [x.path, x.signedUrl]));
+  return paths.map(p => m[p] || '');
+}
+
+$('body').addEventListener('change', async e => {
+  const el = e.target;
+  if (el.dataset.photo && el.files[0] && openLog) {
+    const kind = el.dataset.photo;
+    try {
+      toast('Uploading photo 📸');
+      const blob = await resizeImg(el.files[0], 1280);
+      const path = `${companyId}/${openLog.id}/${kind}-${Date.now()}.jpg`;
+      const up = await sb.storage.from('job-photos').upload(path, blob, { contentType: 'image/jpeg' });
+      if (up.error) throw up.error;
+      const col = kind + '_photos';
+      const u = await sb.from('staff_logs').update({ [col]: [...(openLog[col] || []), path] }).eq('id', openLog.id);
+      if (u.error) throw u.error;
+      toast('Photo saved ✅'); load();
+    } catch (err) { fail(err); }
+  } else if (el.dataset.ck !== undefined && openLog) {
+    const item = CHECKLIST[Number(el.dataset.ck)], cur = new Set(openLog.checklist || []);
+    if (el.checked) cur.add(item); else cur.delete(item);
+    openLog.checklist = [...cur];
+    const u = await sb.from('staff_logs').update({ checklist: openLog.checklist }).eq('id', openLog.id);
+    if (u.error) fail(u.error);
+  }
+});
+
+async function showJob(id) {
+  const r = await sb.from('staff_logs').select('*').eq('id', id).single();
+  if (r.error) return fail(r.error);
+  const l = r.data;
+  const [st, cl, pr] = await Promise.all([
+    sb.from('staff').select('full_name,photo_url').eq('id', l.staff_id).maybeSingle(),
+    l.client_id ? sb.from('clients').select('client_name').eq('id', l.client_id).maybeSingle() : Promise.resolve({}),
+    l.project_id ? sb.from('projects').select('project_name').eq('id', l.project_id).maybeSingle() : Promise.resolve({})
+  ]);
+  const bp = l.before_photos || [], ap = l.after_photos || [], ck = l.checklist || [];
+  const urls = await photoUrls([...bp, ...ap]);
+  const th = (n, off) => Array.from({ length: n }, (_, i) => `<a href="${esc(urls[off + i] || '')}" target="_blank" rel="noopener"><img class="thumb" alt="" src="${esc(urls[off + i] || '')}"></a>`).join('');
+  editing = true;
+  $('body').innerHTML = `<div class="head"><button class="ghost" data-go="${mode}">← Back</button></div>
+    <div style="display:flex;align-items:center;gap:12px;margin-top:12px">${av((st.data || {}).full_name, (st.data || {}).photo_url, 56)}
+      <div><h2 style="margin:0">${esc((st.data || {}).full_name || 'Staff member')}</h2><span class="mute">${esc(l.current_status)} · ${esc(l.job_type || 'No job type')}</span></div></div>
+    <p class="mute">${esc([(cl.data || {}).client_name, (pr.data || {}).project_name].filter(Boolean).join(' · ') || 'No client or project')}<br>
+      ${esc(new Date(l.clock_in_time).toLocaleDateString('en-GB'))} · ${esc(fmt(l.clock_in_time))}${l.clock_out_time ? ' – ' + esc(fmt(l.clock_out_time)) : ''}${l.total_hours_logged != null ? ' · ' + esc(l.total_hours_logged) + ' h' : ''}
+      ${l.latitude != null ? ` · <a href="https://www.google.com/maps?q=${l.latitude},${l.longitude}" target="_blank" rel="noopener">📍 Map</a>` : ''}</p>
+    <h2>📸 Before</h2>${bp.length ? th(bp.length, 0) : '<p class="mute">No before photos.</p>'}
+    <h2>📸 After</h2>${ap.length ? th(ap.length, bp.length) : '<p class="mute">No after photos.</p>'}
+    <h2>✅ Checklist · ${ck.length}/${CHECKLIST.length}</h2>
+    ${CHECKLIST.map(it => `<div class="row" style="justify-content:flex-start;gap:10px"><span>${ck.includes(it) ? '✅' : '⬜'}</span><span class="${ck.includes(it) ? '' : 'mute'}">${esc(it)}</span></div>`).join('')}`;
+}
+
+async function removeRow(kind, row, restore) {
+  const E = ENT[kind], flag = kind === 'staff';
+  if (restore) {
+    const r = done(await sb.from(E.table).update({ archived: false, ...(flag ? { status: 'Active' } : {}) }).eq('id', row.id).select('id'));
+    if (r.error) return fail(r.error);
+    toast('Restored ↩'); editing = false; showArch = false; return load();
+  }
+  let hist = false;
+  for (const [t, c] of (HIST[kind] || [])) {
+    const r = await sb.from(t).select('id', { count: 'exact', head: true }).eq(c, row.id);
+    if (r.error || r.count) { hist = true; break; }
+  }
+  const archive = ARCH.includes(kind) && hist;
+  if (!confirm(archive ? `${NAME(row)} has history, so it will be archived: hidden from the lists, with all records kept. Continue?`
+    : `Permanently delete ${NAME(row)}? This cannot be undone.`)) return;
+  const arch = () => sb.from(E.table).update({ archived: true, ...(flag ? { status: 'Terminated' } : {}) }).eq('id', row.id).select('id');
+  let r = archive ? done(await arch()) : done(await sb.from(E.table).delete().eq('id', row.id).select('id'));
+  if (r.error && !archive && ARCH.includes(kind) && /foreign key|violates/i.test(r.error.message)) r = done(await arch());
+  if (r.error) return fail(r.error);
+  toast(archive ? 'Archived 📦' : 'Deleted 🗑'); editing = false; load();
+}
+
+async function removeQuote(btn) {
+  const q = curQ, arch = q.invoice && q.istatus !== 'Unpaid';
+  if (!confirm(arch ? 'This invoice was sent or paid, so it will be archived: hidden from the lists, with the records kept. Continue?'
+    : `Permanently delete this ${q.invoice ? 'invoice' : 'quotation'}? This cannot be undone.`)) return;
+  btn.disabled = true;
+  let r;
+  if (arch) r = done(await sb.from('quotation_details').update({ archived: true }).eq('id', q.detailId).select('id'));
+  else {
+    r = done(await sb.from('quotation_details').delete().eq('id', q.detailId).select('id'));
+    if (!r.error) r = done(await sb.from('pricing_quotations').delete().eq('id', q.id).select('id'));
+  }
+  if (r.error) { btn.disabled = false; return fail(r.error); }
+  toast(arch ? 'Archived 📦' : 'Deleted 🗑'); mode = q.invoice ? 'invoices' : 'quotes'; editing = false; load();
+}
+
+$('body').addEventListener('click', e => {
+  const b = e.target.closest('[data-del2],[data-restore],[data-arch],[data-job],#qdel');
+  if (!b) return;
+  if (b.dataset.job) { if (!e.target.closest('button,a')) showJob(Number(b.dataset.job)); }
+  else if (b.id === 'qdel') removeQuote(b);
+  else if (b.dataset.arch) { showArch = !showArch; load(); }
+  else if (curForm) removeRow(curForm.kind, curForm.row, !!b.dataset.restore);
+});
+
 $('menu').addEventListener('click', () => { $('nav').hidden = !$('nav').hidden; });
 $('nav').addEventListener('click', e => {
   const b = e.target.closest('[data-nav]');
   if (!b) return;
-  editing = false; $('nav').hidden = true; mode = b.dataset.nav; load();
+  editing = false; showArch = false; $('nav').hidden = true; mode = b.dataset.nav; load();
 });
 
 $('lf').addEventListener('submit', async e => {
