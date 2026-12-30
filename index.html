@@ -427,7 +427,7 @@ const ENT = {
              ['supervisor_id', 'Supervisor', 'pick:staff'], ['team_size', 'Team size', 'number', 0, 1],
              ['priority', 'Priority', 'pick:priority', 0, 'Medium'], ['status', 'Status', 'pick:status', 0, 'Pending']],
     line: (r, L) => [r.project_name, [r.project_type, L.sn[r.supervisor_id], r.priority].filter(Boolean).join(' · ')],
-    badge: (r, L) => [r.status, L.hrs[r.id] ? L.hrs[r.id].toFixed(1) + ' h' : ''].filter(Boolean).join(' · '),
+    badge: (r, L) => [r.status, L.hrs[r.id] ? L.hrs[r.id].toFixed(1) + ' h' : '', (r.photos || []).length ? '📸 ' + r.photos.length : ''].filter(Boolean).join(' · '),
     summary: (rows, L) => `<p class="mute">⏱️ Total hours tracked: <strong style="color:var(--text)">${Object.values(L.hrs).reduce((a, b) => a + b, 0).toFixed(1)} h</strong> across ${rows.length} project${rows.length === 1 ? '' : 's'}</p>` },
   urgent: { table: 'urgent_issues', label: 'urgent issue', title: 'Urgent issues', order: ['created_at', false],
     fields: [['issue_title', 'What happened?', 'text', 1], ['description', 'Details', 'text'], ['project_id', 'Project', 'pick:projects'], ['job_type', 'Job type', 'pick:jtype'],
@@ -536,6 +536,7 @@ $('body').addEventListener('click', e => {
   else if (t.dataset.add) openForm(t.dataset.add, null);
   else if (mode === 'clients') showClient(rowsCache[Number(t.dataset.edit)]);
   else if (mode === 'staff') showStaff(rowsCache[Number(t.dataset.edit)]);
+  else if (mode === 'projects') showProject(rowsCache[Number(t.dataset.edit)]);
   else openForm(mode === 'findetail' ? 'finance' : mode, rowsCache[Number(t.dataset.edit)]);
 });
 
@@ -1418,6 +1419,60 @@ $('body').addEventListener('click', e => {
   else if (b.id === 'qdel') removeQuote(b);
   else if (b.dataset.arch) { showArch = !showArch; load(); }
   else if (curForm) removeRow(curForm.kind, curForm.row, !!b.dataset.restore);
+});
+
+// ---- Post-Construction project page with a photo gallery ----
+let curProject = null;
+async function showProject(p) {
+  editing = true; curProject = p;
+  const [lg, st] = await Promise.all([
+    sb.from('staff_logs').select('total_hours_logged').eq('project_id', p.id),
+    p.supervisor_id ? sb.from('staff').select('full_name').eq('id', p.supervisor_id).maybeSingle() : Promise.resolve({})
+  ]);
+  const hrs = (lg.data || []).reduce((a, l) => a + Number(l.total_hours_logged || 0), 0);
+  const ph = p.photos || [];
+  const urls = await photoUrls(ph);
+  $('body').innerHTML = `<div class="head"><button class="ghost" data-go="projects">← Projects</button><button class="ghost" data-pedit="1">✏️ Edit</button></div>
+    <h2 style="margin-bottom:2px">${esc(p.project_name)}</h2>
+    <p class="mute" style="margin-top:0">${esc([p.project_type, p.address, (st.data || {}).full_name ? 'Supervisor: ' + st.data.full_name : '', p.priority ? p.priority + ' priority' : '', p.status].filter(Boolean).join(' · '))}</p>
+    <div class="row s-Ontheway">⏱️ ${hrs.toFixed(1)} hours tracked · 👥 team of ${esc(p.team_size || 1)}</div>
+    <div class="head"><h2>📸 Project photos (${ph.length})</h2>
+      <label class="chip" style="cursor:pointer;margin:0">+ Add photos<input type="file" accept="image/*" multiple hidden data-pup="1"></label></div>
+    ${ph.length ? ph.map((_, i) => `<span style="position:relative;display:inline-block"><a href="${esc(urls[i] || '')}" target="_blank" rel="noopener"><img class="thumb" alt="" src="${esc(urls[i] || '')}"></a>
+      <button class="ghost" data-pdel="${i}" style="position:absolute;top:10px;right:10px;padding:0 7px;border-radius:99px;line-height:1.4">✕</button></span>`).join('')
+      : '<p class="mute">No photos yet. Add photos of the site, the progress or the finished work.</p>'}`;
+}
+$('body').addEventListener('change', async e => {
+  const el = e.target;
+  if (!el.dataset.pup || !curProject || !el.files.length) return;
+  const files = [...el.files].slice(0, 12);
+  try {
+    const added = [];
+    for (let i = 0; i < files.length; i++) {
+      toast(`Uploading photo ${i + 1} of ${files.length} 📸`);
+      const blob = await resizeImg(files[i], 1600);
+      const path = `${companyId}/projects/${curProject.id}/${Date.now()}-${i}.jpg`;
+      const up = await sb.storage.from('job-photos').upload(path, blob, { contentType: 'image/jpeg' });
+      if (up.error) throw up.error;
+      added.push(path);
+    }
+    const next = [...(curProject.photos || []), ...added];
+    const u = done(await sb.from('projects').update({ photos: next }).eq('id', curProject.id).select('id'));
+    if (u.error) throw u.error;
+    curProject.photos = next; toast('Photos saved ✅'); showProject(curProject);
+  } catch (err) { fail(err); }
+});
+$('body').addEventListener('click', async e => {
+  const b = e.target.closest('[data-pedit],[data-pdel]');
+  if (!b || !curProject) return;
+  if (b.dataset.pedit) { openForm('projects', curProject); return; }
+  const i = Number(b.dataset.pdel), path = (curProject.photos || [])[i];
+  if (!path || !confirm('Delete this photo?')) return;
+  const next = curProject.photos.filter((_, k) => k !== i);
+  const u = done(await sb.from('projects').update({ photos: next }).eq('id', curProject.id).select('id'));
+  if (u.error) return fail(u.error);
+  await sb.storage.from('job-photos').remove([path]);
+  curProject.photos = next; toast('Photo deleted 🗑'); showProject(curProject);
 });
 
 $('menu').addEventListener('click', () => { $('nav').hidden = !$('nav').hidden; });
